@@ -52,62 +52,36 @@ async def check_login(page):
         await page.wait_for_load_state("networkidle")
         await check_for_captcha(page)
 
-        # Selectors for logged-in indicators (presence and visibility indicate login)
-        logged_in_selectors = [
-            '[data-e2e="nav-profile"]',
-            '[data-e2e="nav-avatar"]',
-            '[data-e2e="profile-icon"]',
-            '[data-e2e="nav-profile-avatar"]',
-            'a[href*="/profile"]',
-            'img[alt*="avatar"]',
-            '[data-e2e="nav-profile-menu"]'
-        ]
+        # Check login status with new logic: if login button visible -> not logged in, otherwise if profile visible -> logged in
+        login_button_selector = '#header-login-button'
+        profile_selector = '[data-e2e="nav-profile"]'
 
-        # Selectors for logged-out indicators (presence and visibility indicate logout)
-        logged_out_selectors = [
-            '[data-e2e="login-button"]',
-            '[data-e2e="signup-button"]',
-            'form[action*="login"]',
-            'input[type="email"]',
-            'input[type="password"]',
-            '[data-e2e="nav-login-button"]',
-            'a[href*="login"]',
-            'button:has-text("Log in")',
-            'button:has-text("Sign up")',
-            '[data-e2e="nav-signup-button"]'
-        ]
+        # Check if login button is visible
+        login_button = await page.query_selector(login_button_selector)
+        login_button_visible = False
+        if login_button:
+            login_button_visible = await login_button.is_visible()
+        print(f"Login button '{login_button_selector}' visible: {login_button_visible}")
 
-        # Check for any logged-in indicators
-        is_logged_in = False
-        for selector in logged_in_selectors:
-            found = await page.query_selector(selector)
-            print(f"Checking logged-in selector '{selector}': Found = {bool(found)}")
-            if found:
-                visible = await found.is_visible()
-                print(f"Selector '{selector}' visible: {visible}")
-                if visible:
-                    is_logged_in = True
-                    print(f"Logged-in indicator found and visible: {selector}")
-                    break
-
-        # Check for any logged-out indicators
-        has_logout_indicators = False
-        for selector in logged_out_selectors:
-            found = await page.query_selector(selector)
-            print(f"Checking logged-out selector '{selector}': Found = {bool(found)}")
-            if found:
-                visible = await found.is_visible()
-                print(f"Selector '{selector}' visible: {visible}")
-                if visible:
-                    has_logout_indicators = True
-                    print(f"Logged-out indicator found and visible: {selector}")
-                    break
-
-        # Determine login status: must have login indicators AND no logout indicators
-        print(f"Final determination: is_logged_in = {is_logged_in}, has_logout_indicators = {has_logout_indicators}")
-        if is_logged_in and not has_logout_indicators:
-            print("Already logged in.")
+        if login_button_visible:
+            print("Login button is visible - not logged in.")
+            is_logged_in = False
         else:
+            # If login button not visible, check if profile element is visible
+            profile_element = await page.query_selector(profile_selector)
+            profile_visible = False
+            if profile_element:
+                profile_visible = await profile_element.is_visible()
+            print(f"Profile element '{profile_selector}' visible: {profile_visible}")
+
+            if profile_visible:
+                print("Profile element is visible - already logged in.")
+                is_logged_in = True
+            else:
+                print("Neither login button nor profile element visible - assuming not logged in.")
+                is_logged_in = False
+
+        if not is_logged_in:
             print("Not logged in. Please log in manually in the browser.")
             print("Press Enter here when you have completed the login.")
             # Wait for user input asynchronously
@@ -117,6 +91,23 @@ async def check_login(page):
     except Exception as e:
         print(f"Error during login check: {e}")
         raise
+async def debug_inspect():
+    """
+    Debug mode: Launch browser to TikTok, pause for inspection of login elements.
+    """
+    async with async_playwright() as p:
+        browser_context = await p.chromium.launch_persistent_context(
+            user_data_dir="./user_data",
+            headless=False
+        )
+        page = await browser_context.new_page()
+        await page.goto("https://www.tiktok.com")
+        await page.wait_for_load_state("networkidle")
+        print("Browser launched to TikTok. Please inspect login elements manually.")
+        print("Press Enter here when ready to continue.")
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, input)
+        await browser_context.close()
 
 async def search_videos(page, keyword):
     """
@@ -391,22 +382,37 @@ async def main():
     processed_videos_list, loaded_comments = load_excel_data()
     global COMMENTS
     COMMENTS = loaded_comments
+    if len(sys.argv) > 1 and sys.argv[1] == 'inspect':
+        await debug_inspect()
+        return
+    # Check for test mode to decide browser launch type
+    is_test_mode = len(sys.argv) > 1 and sys.argv[1] == 'test'
     # Initialize Playwright
     async with async_playwright() as p:
-        # Launch browsers with persistent user data directory for session reuse
-        browser_context = await p.chromium.launch_persistent_context(
-            user_data_dir="./user_data",
-            headless=False
-        )
-        page = await browser_context.new_page()
+        if is_test_mode:
+            # For test mode, use fresh browser session (non-persistent)
+            browser = await p.chromium.launch(headless=False, args=["--incognito"])
+            context = await browser.new_context()
+            page = await context.new_page()
+            browser_or_context = browser
+        else:
+            # For normal mode, use persistent context for session reuse
+            browser_or_context = await p.chromium.launch_persistent_context(
+                user_data_dir="./user_data",
+                headless=False
+            )
+            page = await browser_or_context.new_page()
         # Check login status and handle manual login if needed
         await check_login(page)
         # Check for test mode
-        if len(sys.argv) > 1 and sys.argv[1] == 'test':
+        if is_test_mode:
             keyword = 'python'  # Test keyword
             await search_videos(page, keyword)
             await process_videos(page, processed_videos_list)
-            await browser_context.close()
+            if is_test_mode:
+                await browser_or_context.close()
+            else:
+                await browser_or_context.close()
             return
         # Loop for searching videos by keyword input
         while True:
@@ -415,7 +421,10 @@ async def main():
                 break
             await search_videos(page, keyword)
             await process_videos(page, processed_videos_list)
-        await browser_context.close()
+        if is_test_mode:
+            await browser_or_context.close()
+        else:
+            await browser_or_context.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
