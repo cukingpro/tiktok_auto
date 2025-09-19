@@ -5,34 +5,115 @@ Main entry point for the application.
 """
 
 import asyncio
-from playwright.async_api import async_playwright
+from patchright.async_api import async_playwright
 import openpyxl
 import random
 import os
 import sys
+import time
+
+
+# Captcha detection selectors
+CAPTCHA_SELECTORS = [
+    '[class*="captcha"]',
+    '[id*="captcha"]',
+    '[data-e2e*="captcha"]',
+    '.recaptcha',
+    '.hcaptcha',
+    '[class*="recaptcha"]',
+    '[id*="recaptcha"]'
+]
 
 # Global variables for Excel data
 COMMENTS = []
 
+async def check_for_captcha(page):
+    """
+    Check for captcha elements on the page and wait for manual resolution.
+    """
+    for selector in CAPTCHA_SELECTORS:
+        captcha = await page.query_selector(selector)
+        if captcha:
+            print("Captcha detected! Please solve it manually in the browser.")
+            print("Press Enter here when captcha is solved.")
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, input)
+            return True
+    return False
+
 async def check_login(page):
     """
-    Navigate to TikTok and check if user is logged in.
-    If not, prompt user to log in manually and wait for confirmation.
+    Navigate to TikTok and check if user is logged in using multiple indicators.
+    Checks for presence of profile elements AND absence of login prompts.
+    If not logged in, prompt user to log in manually and wait for confirmation.
     """
     try:
         await page.goto("https://www.tiktok.com")
         await page.wait_for_load_state("networkidle")
-        # Check for profile link indicating login
-        profile_element = await page.query_selector('[data-e2e="nav-profile"]')
-        if profile_element is None:
+        await check_for_captcha(page)
+
+        # Selectors for logged-in indicators (presence and visibility indicate login)
+        logged_in_selectors = [
+            '[data-e2e="nav-profile"]',
+            '[data-e2e="nav-avatar"]',
+            '[data-e2e="profile-icon"]',
+            '[data-e2e="nav-profile-avatar"]',
+            'a[href*="/profile"]',
+            'img[alt*="avatar"]',
+            '[data-e2e="nav-profile-menu"]'
+        ]
+
+        # Selectors for logged-out indicators (presence and visibility indicate logout)
+        logged_out_selectors = [
+            '[data-e2e="login-button"]',
+            '[data-e2e="signup-button"]',
+            'form[action*="login"]',
+            'input[type="email"]',
+            'input[type="password"]',
+            '[data-e2e="nav-login-button"]',
+            'a[href*="login"]',
+            'button:has-text("Log in")',
+            'button:has-text("Sign up")',
+            '[data-e2e="nav-signup-button"]'
+        ]
+
+        # Check for any logged-in indicators
+        is_logged_in = False
+        for selector in logged_in_selectors:
+            found = await page.query_selector(selector)
+            print(f"Checking logged-in selector '{selector}': Found = {bool(found)}")
+            if found:
+                visible = await found.is_visible()
+                print(f"Selector '{selector}' visible: {visible}")
+                if visible:
+                    is_logged_in = True
+                    print(f"Logged-in indicator found and visible: {selector}")
+                    break
+
+        # Check for any logged-out indicators
+        has_logout_indicators = False
+        for selector in logged_out_selectors:
+            found = await page.query_selector(selector)
+            print(f"Checking logged-out selector '{selector}': Found = {bool(found)}")
+            if found:
+                visible = await found.is_visible()
+                print(f"Selector '{selector}' visible: {visible}")
+                if visible:
+                    has_logout_indicators = True
+                    print(f"Logged-out indicator found and visible: {selector}")
+                    break
+
+        # Determine login status: must have login indicators AND no logout indicators
+        print(f"Final determination: is_logged_in = {is_logged_in}, has_logout_indicators = {has_logout_indicators}")
+        if is_logged_in and not has_logout_indicators:
+            print("Already logged in.")
+        else:
             print("Not logged in. Please log in manually in the browser.")
             print("Press Enter here when you have completed the login.")
             # Wait for user input asynchronously
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, input)
             print("Continuing...")
-        else:
-            print("Already logged in.")
     except Exception as e:
         print(f"Error during login check: {e}")
         raise
@@ -45,6 +126,7 @@ async def search_videos(page, keyword):
         search_url = f"https://www.tiktok.com/search?q={keyword}"
         await page.goto(search_url)
         await page.wait_for_load_state("networkidle")
+        await check_for_captcha(page)
         print(f"Search completed for keyword: {keyword}")
     except Exception as e:
         print(f"Error during search for keyword '{keyword}': {e}")
@@ -202,21 +284,40 @@ async def scroll_to_load_more(page, times=3):
     except Exception as e:
         print(f"Error scrolling to load more: {e}")
 
-async def process_videos(page, processed_videos_list):
-    """Process videos: like, comment, save if new."""
+async def process_videos(page, processed_videos_list, max_scrolls=5):
+    """Process videos: like, comment, save if new, with scrolling to load more."""
     try:
-        videos = await get_videos_list(page)
-        for video in videos:
-            video_id = video['video_id']
-            if not is_video_processed(video_id, [v['video_id'] for v in processed_videos_list]):
-                await like_video(page, video['element'])
-                comment = get_random_comment()
-                await post_comment(page, video['element'], comment)
-                save_video_details(video, processed_videos_list)
+        previous_video_count = 0
+        scrolls = 0
+        while scrolls < max_scrolls:
+            videos = await get_videos_list(page)
+            print(f"Found {len(videos)} videos on page")
+            processed_count = 0
+            for video in videos:
+                video_id = video['video_id']
+                if not is_video_processed(video_id, [v['video_id'] for v in processed_videos_list]):
+                    await like_video(page, video['element'])
+                    comment = get_random_comment()
+                    await post_comment(page, video['element'], comment)
+                    save_video_details(video, processed_videos_list)
+                    processed_count += 1
+                else:
+                    print(f"Video {video_id} already processed")
+            print(f"Processed {processed_count} new videos in this batch")
+            # Scroll to load more if we processed all current videos
+            if processed_count == len(videos):
+                await scroll_to_load_more(page)
+                scrolls += 1
+                print(f"Scrolled {scrolls} times")
+                # Check if new videos were loaded
+                current_videos = await get_videos_list(page)
+                if len(current_videos) <= previous_video_count:
+                    print("No new videos loaded after scroll, stopping.")
+                    break
+                previous_video_count = len(current_videos)
             else:
-                print(f"Video {video_id} already processed")
-        # Scroll to load more
-        await scroll_to_load_more(page)
+                print("Some videos were already processed, assuming end of list.")
+                break
     except Exception as e:
         print(f"Error processing videos: {e}")
 
@@ -235,7 +336,6 @@ async def like_video(page, video_element):
             class_name = await like_button.get_attribute('class') or ''
             if 'liked' not in class_name.lower():
                 await like_button.click()
-                await page.wait_for_timeout(1000)  # Wait for action
                 print("Liked video")
             else:
                 print("Video already liked")
@@ -258,7 +358,6 @@ async def post_comment(page, video_element, comment):
         comment_button = await video_element.query_selector('[data-e2e="comment-icon"]')
         if comment_button:
             await comment_button.click()
-            await page.wait_for_timeout(1000)
             # Find comment input
             comment_input = await page.query_selector('[data-e2e="comment-input"]')
             if comment_input:
@@ -267,7 +366,6 @@ async def post_comment(page, video_element, comment):
                 submit_button = await page.query_selector('[data-e2e="comment-post"]')
                 if submit_button:
                     await submit_button.click()
-                    await page.wait_for_timeout(1000)
                     print(f"Posted comment: {comment}")
                 else:
                     print("Submit comment button not found")
@@ -296,7 +394,10 @@ async def main():
     # Initialize Playwright
     async with async_playwright() as p:
         # Launch browsers with persistent user data directory for session reuse
-        browser_context = await p.chromium.launch_persistent_context(user_data_dir="./user_data", headless=False)
+        browser_context = await p.chromium.launch_persistent_context(
+            user_data_dir="./user_data",
+            headless=False
+        )
         page = await browser_context.new_page()
         # Check login status and handle manual login if needed
         await check_login(page)
